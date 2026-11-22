@@ -1,7 +1,8 @@
 #include <Arduino.h>
 #include <TMCStepper.h>
 #include <FastAccelStepper.h>
-#include <BleKeyboard.h>
+#include <CanonBLERemote.h>
+#include "SerialKeyParser.h"
 #include <stdarg.h>
 #include <stdio.h>
 
@@ -11,28 +12,31 @@
 // IMPORTANT: Calibrate these separately from your camera's field of view
 // and desired photo overlap. These are EXAMPLE pitches, NOT calculated
 // for your telescope; the automatic scan will use these as maximum spacings.
-constexpr uint32_t FRAME_AZ_PITCH = 2000;    // microsteps between columns
-constexpr uint32_t FRAME_EL_PITCH = 600;     // microsteps between rows
+constexpr uint32_t FRAME_AZ_PITCH = 2800;    // microsteps between columns
+constexpr uint32_t FRAME_EL_PITCH = 1000;     // microsteps between rows
 
 // Manual movement sizes, independent for azimuth and elevation.
+// Ctrl+arrows: one fifth of a frame pitch, rounded down, at least one microstep.
+constexpr int32_t AZ_MICRO_MOVEMENT = FRAME_AZ_PITCH >= 5 ? FRAME_AZ_PITCH / 5 : 1;
+constexpr int32_t EL_MICRO_MOVEMENT = FRAME_EL_PITCH >= 5 ? FRAME_EL_PITCH / 5 : 1;
 constexpr int32_t AZ_SMALL_MOVEMENT = FRAME_AZ_PITCH;
-constexpr int32_t AZ_LARGE_MOVEMENT = FRAME_AZ_PITCH*15;
+constexpr int32_t AZ_LARGE_MOVEMENT = FRAME_AZ_PITCH * 10;
 constexpr int32_t EL_SMALL_MOVEMENT = FRAME_EL_PITCH;
-constexpr int32_t EL_LARGE_MOVEMENT = FRAME_EL_PITCH*15;
+constexpr int32_t EL_LARGE_MOVEMENT = FRAME_EL_PITCH * 10;
 
-// Manual movement speeds. Uppercase retains the faster movement.
-constexpr uint32_t SLOW_SPEED = 2000;        // microsteps / second
-constexpr uint32_t FAST_SPEED = SLOW_SPEED* 3 ;       // microsteps / second
+// Manual movement speeds. Shift+arrows use the faster movement.
+constexpr uint32_t SLOW_SPEED = 3000;        // microsteps / second
+constexpr uint32_t FAST_SPEED = SLOW_SPEED * 3 ;       // microsteps / second
 constexpr uint32_t ACCELERATION = 2500;     // microsteps / second^2
 
 // Frame-to-frame scanning is deliberately gentle.
 // Initial return to home (g) and manual return (h) use FAST_SPEED.
-constexpr uint32_t AZ_SCAN_SPEED = 400;     // microsteps / second
-constexpr uint32_t EL_SCAN_SPEED = 300;     // microsteps / second
-constexpr uint32_t AZ_SCAN_ACCELERATION = 500; // microsteps / second^2
-constexpr uint32_t EL_SCAN_ACCELERATION = 400; // microsteps / second^2
+constexpr uint32_t AZ_SCAN_SPEED = SLOW_SPEED;     // microsteps / second
+constexpr uint32_t EL_SCAN_SPEED = SLOW_SPEED;     // microsteps / second
+constexpr uint32_t AZ_SCAN_ACCELERATION = ACCELERATION; // microsteps / second^2
+constexpr uint32_t EL_SCAN_ACCELERATION = ACCELERATION; // microsteps / second^2
 
-constexpr uint32_t SETTLE_MS = 3000;        // after motion, before shutter
+constexpr uint32_t SETTLE_MS = 2000;        // after motion, before shutter
 constexpr uint32_t DRY_RUN_PAUSE_MS = 250;  // per-frame pause in dry-run mode
 constexpr uint32_t AFTER_SHOT_MS = 1000;    // after shutter, before movement
 constexpr uint32_t MAX_FRAMES = 1500;       // accidental-scan safety cap
@@ -66,10 +70,16 @@ HardwareSerial azUart(1), elUart(2);
 TMC2209Stepper azDriver(&azUart, R_SENSE, 0);
 TMC2209Stepper elDriver(&elUart, R_SENSE, 0);
 FastAccelStepperEngine engine;
+SerialKeyParser serialKeys;
 FastAccelStepper *azMotor = nullptr, *elMotor = nullptr;
+bool motorsEnergized = false;          // explicit e/x mode, off at boot
 
-// Keep the name that is already paired with the Android phone.
-BleKeyboard bleKeyboard("Panorama Shut2", "DIY", 100);
+// Emulate a Canon BR-E1 remote, not a phone HID keyboard.
+CanonBLERemote canonRemote("Panorama Canon");
+bool cameraPaired = false;
+bool pairingAttempted = false;
+constexpr unsigned int CAMERA_PAIR_SECONDS = 10;
+constexpr uint32_t CAMERA_RETRY_MS = 5000;
 
 // ============================================================
 // SERIAL LOGGING -- always CR + LF (suitable for PuTTY)
@@ -122,25 +132,21 @@ FastAccelStepper *configureMotor(int stepPin, int dirPin,
   return motor;
 }
 
-void enableMotors() {
-  azMotor->enableOutputs();
-  elMotor->enableOutputs();
-  delay(2);
-}
-
 // ============================================================
 // BLUETOOTH SHUTTER
 // ============================================================
 bool triggerShutter() {
-  if (!bleKeyboard.isConnected()) {
-    logf("BLE not connected: photo NOT taken.");
+  if (!cameraPaired) {
+    logf("No usable Canon pairing: put camera in Remote pairing mode, then press t.");
     return false;
   }
-
-  // In the Pixel Camera settings, configure volume button as Shutter.
-  bleKeyboard.press(KEY_MEDIA_VOLUME_UP);
-  delay(100);                         // reliable short press
-  bleKeyboard.releaseAll();
+  // The library reconnects to the saved camera here. This may block, so
+  // callers must only trigger while stationary. Success means a command
+  // was sent, NOT confirmation that the camera saved a photograph.
+  if (!canonRemote.trigger()) {
+    logf("Canon shutter failed: camera unavailable; frame NOT counted.");
+    return false;
+  }
   return true;
 }
 
@@ -163,6 +169,54 @@ bool dryRunMode = false;                  // 'y' toggles this while idle
 
 
 bool scanActive() { return scanState != ScanState::Idle; }
+
+bool requireEnergizedMotors() {
+  if (motorsEnergized) return true;
+  logf("Motors are DE-ENERGIZED; press e before movement or setting corners.");
+  return false;
+}
+
+void deenergizeMotors() {
+  if (scanActive() || motorsMoving()) {
+    logf("Cannot de-energize during movement/scan. Press s, wait for stop, then x.");
+    return;
+  }
+  const bool azDisabled = azMotor->disableOutputs();
+  const bool elDisabled = elMotor->disableOutputs();
+  if (!azDisabled || !elDisabled) {
+    // These are directly wired, active-low EN pins: force the off state.
+    digitalWrite(AZ_EN, HIGH);
+    digitalWrite(EL_EN, HIGH);
+    logf("Driver disable failed; both EN pins forced HIGH.");
+  }
+  motorsEnergized = false;
+  // Manual cable movement is not measured. Old counts are no longer a home.
+  homeDefined = false;
+  targetDefined = false;
+  manualMovementPending = false;
+  logf("Motors DE-ENERGIZED; home/target cleared. Press e, then redefine c/b.");
+}
+
+void energizeMotors() {
+  if (motorsEnergized) {
+    logf("Motors are already ENERGIZED.");
+    return;
+  }
+  if (scanActive() || motorsMoving()) {
+    logf("Stop movement/scan before energizing motors.");
+    return;
+  }
+  const bool azEnabled = azMotor->enableOutputs();
+  const bool elEnabled = elMotor->enableOutputs();
+  if (!azEnabled || !elEnabled) {
+    deenergizeMotors();
+    logf("ERROR: could not energize both motors; movement remains disabled.");
+    return;
+  }
+  delay(2);
+  motorsEnergized = true;
+  logf("Motors ENERGIZED; holding torque enabled. Set c/b before a new scan.");
+}
 
 uint32_t pointsForRange(int32_t extent, uint32_t maxPitch) {
   const uint64_t distance = extent < 0 ? uint64_t(-(int64_t)extent)
@@ -188,7 +242,7 @@ void getFramePosition(uint32_t photoIndex, int32_t &az, int32_t &el) {
 }
 
 bool commandAbsoluteMove(int32_t az, int32_t el, bool fastTravel = false) {
-  enableMotors();
+  if (!requireEnergizedMotors()) return false;
   // Fast for homing journeys, gentle between panorama frames.
   azMotor->setSpeedInHz(fastTravel ? FAST_SPEED : AZ_SCAN_SPEED);
   elMotor->setSpeedInHz(fastTravel ? FAST_SPEED : EL_SCAN_SPEED);
@@ -233,6 +287,7 @@ void goToFrame(uint32_t index) {
 }
 
 void startScan() {
+  if (!requireEnergizedMotors()) return;
   if (scanActive()) {
     logf("Scan is already active.");
     return;
@@ -245,8 +300,8 @@ void startScan() {
     logf("Wait for motors to stop before starting scan.");
     return;
   }
-  if (!dryRunMode && !bleKeyboard.isConnected()) {
-    logf("BLE shutter disconnected; connect your phone first (or press y for dry run).");
+  if (!dryRunMode && !cameraPaired) {
+    logf("Pair the Canon camera with t first (or press y for dry run).");
     return;
   }
   columns = pointsForRange(targetAz, FRAME_AZ_PITCH);
@@ -297,7 +352,7 @@ void updateScan() {
       const uint32_t pauseMs = dryRunMode ? DRY_RUN_PAUSE_MS : SETTLE_MS;
       if ((uint32_t)(millis() - stageStartedAt) >= pauseMs) {
         if (dryRunMode) {
-          // One visit per frame; never access BLE or send a shutter key.
+          // One visit per frame; never access BLE or send a shutter command.
           ++photosTaken;
           logf("DRY frame %lu/%lu: AZ=%ld EL=%ld (no shutter)",
                (unsigned long)photosTaken,
@@ -315,23 +370,26 @@ void updateScan() {
           } else {
             goToFrame(photosTaken);
           }
-        } else if (!bleKeyboard.isConnected()) {
-          logf("BLE disconnected: waiting (no photo skipped).");
-          scanState = ScanState::WaitingForBluetooth;
         } else if (triggerShutter()) {
           ++photosTaken;
           logf("SHUTTER sent %lu/%lu", (unsigned long)photosTaken,
                (unsigned long)(columns * rows));
           stageStartedAt = millis();
           scanState = ScanState::AfterShot;
+        } else {
+          stageStartedAt = millis();
+          scanState = ScanState::WaitingForBluetooth;
+          logf("Waiting for Canon camera; no frame skipped. Press s to cancel.");
         }
       }
       break;
     }
 
     case ScanState::WaitingForBluetooth:
-      if (bleKeyboard.isConnected()) {
-        logf("BLE reconnected; settling again.");
+      // A Canon remote is a BLE client: trigger() initiates reconnection.
+      // Waiting for isConnected() alone would never reconnect the camera.
+      if ((uint32_t)(millis() - stageStartedAt) >= CAMERA_RETRY_MS) {
+        logf("Retrying Canon camera after settling.");
         stageStartedAt = millis();
         scanState = ScanState::Settling;
       }
@@ -360,12 +418,11 @@ void updateScan() {
 // ============================================================
 void manualMove(FastAccelStepper *motor, int32_t steps,
                 uint32_t speed, const char *axis) {
+  if (!requireEnergizedMotors()) return;
   if (scanActive()) {
     logf("Scan active: press s to cancel first.");
     return;
   }
-  motor->enableOutputs();
-  delay(2);
   motor->setSpeedInHz(speed);
   motor->setAcceleration(ACCELERATION);
   auto result = motor->move(steps);
@@ -378,26 +435,49 @@ void manualMove(FastAccelStepper *motor, int32_t steps,
   }
 }
 
+void printCameraHelp() {
+  logf("=== Canon M50: pairing and first photo ===");
+  logf("1. MENU > yellow wrench tab, page 1 > Wireless communication settings");
+  logf("2. Bluetooth function > Bluetooth function > Remote");
+  logf("3. Pairing > SET; leave the camera on the pairing screen.");
+  logf("4. Serial console: 115200 baud. Stop motors/scan, send t.");
+  logf("   Expected: Canon paired. Restart ESP32 before retrying t.");
+  logf("5. Camera Drive mode > Self-timer:10sec/remote");
+  logf("6. Return to shooting screen; send f to test a photo.");
+  logf("Already paired? Normally use f to reconnect; no new t needed.");
+  logf("Pairing blocked/failing? Camera: Wireless communication settings >");
+  logf("  Bluetooth function > Check/clear connection info > SET > OK.");
+  logf("Then choose Remote > Pairing again, restart ESP32 and send t once.");
+  logf("If still failing: turn camera off, remove/reinsert battery, then retry.");
+  logf("Required for modified arrow keys: PuTTY > Terminal > Keyboard:");
+  logf("  select xterm-style bitmap, then save the session.");
+}
+
 void printHelp() {
-  logf("l/L r/R u/U d/D = small/large move");
+  logf("Arrows = normal step (AZ=%ld, EL=%ld)",
+       (long)AZ_SMALL_MOVEMENT, (long)EL_SMALL_MOVEMENT);
+  logf("Shift+arrows = big step, fast (AZ=%ld, EL=%ld)",
+       (long)AZ_LARGE_MOVEMENT, (long)EL_LARGE_MOVEMENT);
+  logf("Ctrl+arrows = micro step (AZ=%ld, EL=%ld)",
+       (long)AZ_MICRO_MOVEMENT, (long)EL_MICRO_MOVEMENT);
+  logf("PuTTY Terminal > Keyboard: xterm-style bitmap for modified arrows.");
+  logf("e = energize both motors (required after boot or x)");
+  logf("x = de-energize both (idle only; clears home/target); s = stop with hold");
   logf("c = set top-left HOME to (0,0); b = mark bottom-right");
   logf("y = toggle DRY RUN (no BLE, shorter pause); g = start scan");
-  logf("f = manual BLE photo (even in dry mode)");
+  logf("t = pair Canon camera (idle only, once per boot)");
+  logf("! = Canon M50 pairing/setup guide");
+  logf("f = manual Canon photo (stationary, even in dry mode)");
   logf("h = go HOME; s = stop/cancel; p = position; ? = help");
 }
 
 void handleCommand(char cmd) {
   switch (cmd) {
-    case 'l': manualMove(azMotor, -AZ_SMALL_MOVEMENT, SLOW_SPEED, "AZ"); break;
-    case 'L': manualMove(azMotor, -AZ_LARGE_MOVEMENT, FAST_SPEED, "AZ"); break;
-    case 'r': manualMove(azMotor,  AZ_SMALL_MOVEMENT, SLOW_SPEED, "AZ"); break;
-    case 'R': manualMove(azMotor,  AZ_LARGE_MOVEMENT, FAST_SPEED, "AZ"); break;
-    case 'u': manualMove(elMotor,  EL_SMALL_MOVEMENT, SLOW_SPEED, "EL"); break;
-    case 'U': manualMove(elMotor,  EL_LARGE_MOVEMENT, FAST_SPEED, "EL"); break;
-    case 'd': manualMove(elMotor, -EL_SMALL_MOVEMENT, SLOW_SPEED, "EL"); break;
-    case 'D': manualMove(elMotor, -EL_LARGE_MOVEMENT, FAST_SPEED, "EL"); break;
+    case 'e': energizeMotors(); break;
+    case 'x': deenergizeMotors(); break;
 
     case 'c':
+      if (!requireEnergizedMotors()) break;
       if (scanActive() || motorsMoving()) {
         logf("Cannot redefine home during movement/scan.");
       } else {
@@ -410,6 +490,7 @@ void handleCommand(char cmd) {
       break;
 
     case 'b':
+      if (!requireEnergizedMotors()) break;
       if (scanActive() || motorsMoving() || !homeDefined) {
         logf("Set home with c, then stop at bottom-right before b.");
       } else {
@@ -442,6 +523,7 @@ void handleCommand(char cmd) {
     case 'g': startScan(); break;
 
     case 'h':
+      if (!requireEnergizedMotors()) break;
       if (!homeDefined || scanActive() || motorsMoving()) {
         logf("Cannot go home yet (undefined home or busy).");
       } else if (commandAbsoluteMove(0, 0, true)) {
@@ -450,19 +532,39 @@ void handleCommand(char cmd) {
       }
       break;
 
+    case 't':
+      if (scanActive() || motorsMoving()) {
+        logf("Stop movement/scan before pairing the camera.");
+      } else if (pairingAttempted) {
+        logf("Restart ESP32 before another pairing attempt.");
+      } else {
+        // Upstream 1.0.2 retains scan state after pair(). Restrict pairing
+        // to once per boot to avoid reusing a stale discovery result.
+        pairingAttempted = true;
+        cameraPaired = false;
+        logf("Pairing Canon: camera must be in Bluetooth Remote > Pairing.");
+        cameraPaired = canonRemote.pair(CAMERA_PAIR_SECONDS);
+        logf(cameraPaired ? "Canon paired; enable remote drive mode, then test f."
+                         : "Pairing failed. Restart ESP32 before retrying t.");
+      }
+      break;
+
     case 'f':
-      if (scanActive()) {
-        logf("Scan active; no extra shutter during scan.");
+      if (scanActive() || motorsMoving()) {
+        logf("Stop movement/scan before taking a manual photo.");
       } else if (triggerShutter()) {
-        logf("Manual shutter triggered.");
+        logf("Manual Canon shutter command sent (capture not confirmed).");
       }
       break;
 
     case 'p':
       printPosition();
+      logf("Motors: %s | Home: %s",
+           motorsEnergized ? "ENERGIZED" : "DE-ENERGIZED",
+           homeDefined ? "set" : "unset (counts unreferenced)");
       logf("Mode: %s | BLE: %s | Target: %s | Scan: %s | %s: %lu",
            dryRunMode ? "DRY RUN" : "PHOTO",
-           bleKeyboard.isConnected() ? "connected" : "disconnected",
+           canonRemote.isConnected() ? "connected" : "disconnected",
            targetDefined ? "set" : "unset",
            scanActive() ? "active" : "idle",
            dryRunMode ? "Frames visited" : "Shutters sent",
@@ -476,8 +578,33 @@ void handleCommand(char cmd) {
       break;
 
     case '?': printHelp(); break;
+    case '!': printCameraHelp(); break;
     case '\r': case '\n': case ' ': break;
     default: logf("Unknown command '%c'. Press ? for help.", cmd); break;
+  }
+}
+
+// Decode cursor direction and modifiers before dispatching movement.
+void handleSerialByte(uint8_t byte) {
+  const int key = serialKeys.feed(byte, millis());
+  if (key == SerialKeyParser::None) return;
+  if (key < SerialKeyParser::Up) {
+    handleCommand((char)key);
+    return;
+  }
+  const bool big = (key & SerialKeyParser::Shift) != 0;
+  const bool micro = (key & SerialKeyParser::Ctrl) != 0;
+  const int32_t azSteps = big ? AZ_LARGE_MOVEMENT
+                             : micro ? AZ_MICRO_MOVEMENT : AZ_SMALL_MOVEMENT;
+  const int32_t elSteps = big ? EL_LARGE_MOVEMENT
+                             : micro ? EL_MICRO_MOVEMENT : EL_SMALL_MOVEMENT;
+  const uint32_t speed = big ? FAST_SPEED : SLOW_SPEED;
+  const int direction = key & ~(SerialKeyParser::Shift | SerialKeyParser::Ctrl);
+  switch (direction) {
+    case SerialKeyParser::Up: manualMove(elMotor, elSteps, speed, "EL"); break;
+    case SerialKeyParser::Down: manualMove(elMotor, -elSteps, speed, "EL"); break;
+    case SerialKeyParser::Right: manualMove(azMotor, azSteps, speed, "AZ"); break;
+    case SerialKeyParser::Left: manualMove(azMotor, -azSteps, speed, "AZ"); break;
   }
 }
 
@@ -516,8 +643,14 @@ void setup() {
     while (true) delay(1000);
   }
 
-  bleKeyboard.begin();
-  logf("BLE: advertising as Panorama Shut2");
+  deenergizeMotors();                    // remain off until explicit e
+  canonRemote.init();
+  const String cameraAddress = canonRemote.getPairedAddressString();
+  cameraPaired = cameraAddress.length() == 17 &&
+                 cameraAddress != "00:00:00:00:00:00";
+  logf("Canon BLE remote: Panorama Canon | saved camera: %s",
+       cameraPaired ? cameraAddress.c_str() : "none (press t to pair)");
+  logf("Canon connects on shutter demand; p may show disconnected until f/g.");
   logf("Current: AZ=%u mA, EL=%u mA; 16 microsteps",
        AZ_CURRENT_MA, EL_CURRENT_MA);
   logf("Grid pitch (change in sketch): AZ=%lu, EL=%lu microsteps",
@@ -535,7 +668,7 @@ void setup() {
 
 void loop() {
   while (Serial.available() > 0) {
-    handleCommand((char)Serial.read());
+    handleSerialByte((uint8_t)Serial.read());
   }
 
   updateScan();

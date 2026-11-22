@@ -1,0 +1,1 @@
+This repo contains ESP32 firmware for motorized azimuth and elevation head on which I have a cheap SkyWatcher 80/400 attached to Nikon 1 S2 camera. I intend to use this setup for making gigapixel panorama.
